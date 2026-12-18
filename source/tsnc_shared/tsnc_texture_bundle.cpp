@@ -160,6 +160,7 @@ static TsncReturnCode readNetworkLayer(TsncMemoryBuffer* memoryBuffer, TsncValue
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
     returnCode = tsncMemoryBufferReadUInt32(memoryBuffer, &networkLayer->inputCount);
     TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+    TSNC_RETURN_ON_ERROR(networkLayer->outputCount > 0 && networkLayer->inputCount > 0, TSNC_ERROR_INVALID_FORMAT);
 
     const uint64_t minWeightCount = (uint64_t)networkLayer->outputCount * (uint64_t)networkLayer->inputCount;
     TSNC_RETURN_ON_ERROR(minWeightCount <= UINT32_MAX, TSNC_ERROR_INVALID_FORMAT);
@@ -236,6 +237,11 @@ static TsncReturnCode readNetwork(TsncMemoryBuffer* memoryBuffer, TsncTextureBun
     {
         returnCode = readNetworkLayer(memoryBuffer, textureBundle->format, &textureBundle->layers[currentLayerIndex], majorVersion);
         TSNC_RETURN_ON_ERROR(returnCode == TSNC_OK, returnCode);
+
+        if (currentLayerIndex > 0)
+        {
+            TSNC_RETURN_ON_ERROR(textureBundle->layers[currentLayerIndex].inputCount == textureBundle->layers[currentLayerIndex - 1].outputCount, TSNC_ERROR_INVALID_FORMAT);
+        }
 
         textureBundle->layers[currentLayerIndex].index = currentLayerIndex;
     }

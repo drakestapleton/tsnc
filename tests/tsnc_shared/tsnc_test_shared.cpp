@@ -1509,3 +1509,95 @@ TEST(TestTsncParserSafety, LoaderHonorsNetworkOffsetAndRejectsMalformedPayloads)
     ASSERT_EQ(tsncTextureBundleSerializeToBuffer(&bundle, serializedBuf, serializedSize), TSNC_OK);
     EXPECT_EQ(memcmp(serializedBuf, buffer, stdSize), 0);
 }
+static size_t buildChainedV2Bundle(uint8_t* outBuffer, size_t outCapacity, const uint32_t layerInputs[TSNC_TEXTURE_BUNDLE_MAX_LAYERS], const uint32_t layerOutputs[TSNC_TEXTURE_BUNDLE_MAX_LAYERS])
+{
+    TsncMemoryBuffer buf = {};
+    if (tsncMemoryBufferInitialize(&buf, outBuffer, outCapacity) != TSNC_OK)
+        return 0;
+
+    size_t networkChunkSize = 6u;
+    for (uint32_t i = 0; i < TSNC_TEXTURE_BUNDLE_MAX_LAYERS; ++i)
+    {
+        const uint32_t weightCount = layerInputs[i] * layerOutputs[i];
+        const uint32_t biasCount   = layerOutputs[i];
+        networkChunkSize += 16u + (size_t)(weightCount + biasCount) * sizeof(TsncFloat16);
+    }
+
+    const uint64_t headerSize    = 33u;  // v2, 1 latent
+    const uint64_t networkOffset = headerSize;
+    const uint64_t latentOffset  = headerSize + networkChunkSize;
+    const size_t   latentSize    = 22u + TSNC_BC1_BLOCK_BYTES;
+    if (latentOffset + latentSize > outCapacity)
+        return 0;
+
+    tsncMemoryBufferWriteUInt32(&buf, TSNC_FILE_FORMAT_MAGIC);
+    tsncMemoryBufferWriteUInt8(&buf, TSNC_FILE_FORMAT_CURRENT_VERSION);
+    tsncMemoryBufferWriteUInt64(&buf, 0x0102030405060708ull);
+    tsncMemoryBufferWriteUInt64(&buf, networkOffset);
+    tsncMemoryBufferWriteUInt32(&buf, 1u);
+    tsncMemoryBufferWriteUInt64(&buf, latentOffset);
+
+    tsncMemoryBufferWriteUInt32(&buf, TSNC_TEXTURE_BUNDLE_MAX_LAYERS);
+    tsncMemoryBufferWriteUInt8(&buf, (uint8_t)TSNC_VALUE_FORMAT_FLOAT16);
+    tsncMemoryBufferWriteUInt8(&buf, (uint8_t)TSNC_ACTIVATION_FUNCTION_RELU);
+    for (uint32_t i = 0; i < TSNC_TEXTURE_BUNDLE_MAX_LAYERS; ++i)
+    {
+        const uint32_t weightCount = layerInputs[i] * layerOutputs[i];
+        const uint32_t biasCount   = layerOutputs[i];
+        tsncMemoryBufferWriteUInt32(&buf, layerOutputs[i]);
+        tsncMemoryBufferWriteUInt32(&buf, layerInputs[i]);
+        tsncMemoryBufferWriteUInt32(&buf, weightCount);
+        tsncMemoryBufferWriteUInt32(&buf, biasCount);
+        for (uint32_t w = 0; w < weightCount + biasCount; ++w)
+            tsncMemoryBufferWriteFloat16(&buf, 0x3C00u);
+    }
+
+    tsncMemoryBufferWriteUInt32(&buf, 4u);
+    tsncMemoryBufferWriteUInt32(&buf, 4u);
+    tsncMemoryBufferWriteUInt32(&buf, 1u);
+    tsncMemoryBufferWriteUInt32(&buf, 0u);
+    tsncMemoryBufferWriteUInt32(&buf, 0u);
+    tsncMemoryBufferWriteUInt8(&buf, (uint8_t)TSNC_TEXTURE_FORMAT_BC1);
+    tsncMemoryBufferWriteUInt8(&buf, 0u);
+    const uint8_t bc1Block[TSNC_BC1_BLOCK_BYTES] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    tsncMemoryBufferWriteBytes(&buf, bc1Block, sizeof(bc1Block));
+
+    size_t finalSize = 0;
+    if (tsncMemoryBufferGetOffset(&buf, &finalSize) != TSNC_OK)
+        return 0;
+    return finalSize;
+}
+
+TEST(TestTsncParserSafety, LoaderRejectsZeroAndUnchainedNetworkLayers)
+{
+    uint8_t           buffer[4096] = {};
+    TsncTextureBundle bundle       = {};
+
+    // Valid chained 3-layer network loads cleanly.
+    const uint32_t validIn[TSNC_TEXTURE_BUNDLE_MAX_LAYERS]  = {12u, 16u, 16u};
+    const uint32_t validOut[TSNC_TEXTURE_BUNDLE_MAX_LAYERS] = {16u, 16u, 6u};
+    const size_t   validSize                                = buildChainedV2Bundle(buffer, sizeof(buffer), validIn, validOut);
+    ASSERT_GT(validSize, 0u);
+    EXPECT_EQ(tsncTextureBundleCreateFromBuffer(buffer, validSize, &bundle), TSNC_OK);
+
+    // Layer 1 input != Layer 0 output is rejected.
+    const uint32_t badChain01In[TSNC_TEXTURE_BUNDLE_MAX_LAYERS]  = {12u, 32u, 16u};
+    const uint32_t badChain01Out[TSNC_TEXTURE_BUNDLE_MAX_LAYERS] = {16u, 16u, 6u};
+    const size_t   badChain01Size                                = buildChainedV2Bundle(buffer, sizeof(buffer), badChain01In, badChain01Out);
+    ASSERT_GT(badChain01Size, 0u);
+    EXPECT_EQ(tsncTextureBundleCreateFromBuffer(buffer, badChain01Size, &bundle), TSNC_ERROR_INVALID_FORMAT);
+
+    // Layer 2 input != Layer 1 output is rejected.
+    const uint32_t badChain12In[TSNC_TEXTURE_BUNDLE_MAX_LAYERS]  = {12u, 16u, 32u};
+    const uint32_t badChain12Out[TSNC_TEXTURE_BUNDLE_MAX_LAYERS] = {16u, 16u, 6u};
+    const size_t   badChain12Size                                = buildChainedV2Bundle(buffer, sizeof(buffer), badChain12In, badChain12Out);
+    ASSERT_GT(badChain12Size, 0u);
+    EXPECT_EQ(tsncTextureBundleCreateFromBuffer(buffer, badChain12Size, &bundle), TSNC_ERROR_INVALID_FORMAT);
+
+    // Zero layer dimensions are rejected.
+    const uint32_t zeroIn[TSNC_TEXTURE_BUNDLE_MAX_LAYERS]  = {0u, 16u, 16u};
+    const uint32_t zeroOut[TSNC_TEXTURE_BUNDLE_MAX_LAYERS] = {16u, 16u, 6u};
+    const size_t   zeroSize                                = buildChainedV2Bundle(buffer, sizeof(buffer), zeroIn, zeroOut);
+    ASSERT_GT(zeroSize, 0u);
+    EXPECT_EQ(tsncTextureBundleCreateFromBuffer(buffer, zeroSize, &bundle), TSNC_ERROR_INVALID_FORMAT);
+}
